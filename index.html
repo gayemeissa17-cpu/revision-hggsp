@@ -467,7 +467,7 @@
       <div class="grid-2">
         <div class="card">
           <h2>Audio Lo-Fi &amp; fichiers locaux</h2>
-          <p class="muted">Synthétiseur Web Audio API sans droit d'auteur ou lecture d'une playlist de fichiers audio choisis sur l'appareil.</p>
+          <p class="muted">Synthétiseur Web Audio API sans droit d'auteur ou playlist locale persistée dans IndexedDB (sous réserve des quotas/nettoyages du navigateur).</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
             <button class="btn" id="lofi-toggle">Lancer Lo-Fi</button>
             <input id="audio-file-input" type="file" accept="audio/*" multiple />
@@ -836,7 +836,7 @@
         renderPomo();
       });
 
-      // --- AUDIO LO-FI & FICHIERS ---
+      // --- AUDIO LO-FI & FICHIERS (INDEXEDDB) ---
       let audioCtx = null;
       let lofiTimer = null;
       const lofiBtn = document.getElementById("lofi-toggle");
@@ -896,6 +896,59 @@
         player.insertAdjacentElement("afterend", playlistBox);
       }
 
+      function openAudioDB() {
+        return new Promise((resolve, reject) => {
+          if (!("indexedDB" in window)) return reject(new Error("no idb"));
+          const req = indexedDB.open("patrimoine_audio_db", 1);
+          req.onupgradeneeded = () => {
+            req.result.createObjectStore("tracks", { keyPath: "id", autoIncrement: true });
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      }
+
+      async function saveTracksToDB(files) {
+        try {
+          const db = await openAudioDB();
+          const tx = db.transaction("tracks", "readwrite");
+          const store = tx.objectStore("tracks");
+          for (const file of files) {
+            store.add({ name: file.name, blob: file });
+          }
+          await new Promise((resolve) => {
+            tx.oncomplete = resolve;
+            tx.onerror = resolve;
+          });
+        } catch (_) {}
+      }
+
+      async function loadTracksFromDB() {
+        try {
+          const db = await openAudioDB();
+          return await new Promise((resolve) => {
+            const tx = db.transaction("tracks", "readonly");
+            const req = tx.objectStore("tracks").getAll();
+            req.onsuccess = () => resolve(req.result || []);
+            req.onerror = () => resolve([]);
+          });
+        } catch (_) {
+          return [];
+        }
+      }
+
+      async function clearTracksDB() {
+        try {
+          const db = await openAudioDB();
+          const tx = db.transaction("tracks", "readwrite");
+          tx.objectStore("tracks").clear();
+          await new Promise((resolve) => {
+            tx.oncomplete = resolve;
+            tx.onerror = resolve;
+          });
+        } catch (_) {}
+      }
+
       function playTrack(idx) {
         if (!playlist.length) return;
         trackIndex = (idx + playlist.length) % playlist.length;
@@ -916,11 +969,38 @@
           btn.addEventListener("click", () => playTrack(i));
           playlistBox.appendChild(btn);
         });
+        if (playlist.length) {
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "btn secondary small";
+          clearBtn.style.margin = "4px 4px 0 0";
+          clearBtn.textContent = "Vider playlist";
+          clearBtn.addEventListener("click", async () => {
+            playlist.forEach((t) => URL.revokeObjectURL(t.url));
+            playlist = [];
+            trackIndex = 0;
+            player.removeAttribute("src");
+            player.load();
+            await clearTracksDB();
+            renderPlaylist();
+          });
+          playlistBox.appendChild(clearBtn);
+        }
       }
 
-      audioInput.addEventListener("change", (e) => {
+      loadTracksFromDB().then((saved) => {
+        if (!saved.length) return;
+        playlist = saved.map((row) => ({
+          name: row.name,
+          url: URL.createObjectURL(row.blob)
+        }));
+        renderPlaylist();
+      });
+
+      audioInput.addEventListener("change", async (e) => {
         const files = Array.from(e.target.files || []);
         if (!files.length) return;
+        await saveTracksToDB(files);
         const newTracks = files.map((file) => ({
           name: file.name,
           url: URL.createObjectURL(file)
